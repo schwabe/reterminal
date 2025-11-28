@@ -1,0 +1,707 @@
+esphome:
+  name: reterminal
+  friendly_name: reterminal
+  on_boot:
+    priority: -100.0
+    then:
+      - output.turn_on: bsp_battery_enable
+      - lambda: |-
+           id(wakeup_cause).state = esp_sleep_get_wakeup_cause();
+
+      - script.execute: update_diagnostic_sensors
+      - wait_until:
+          condition: api.connected
+      - logger.log: "On boot running"
+      - script.execute: get_data_then_refresh_screen
+
+  includes: 
+    - epaper.h
+
+substitutions:
+  time_zone: "Europe/Berlin"
+  sleep_time: 60min
+  friendly_name: reTerminal
+
+esp32:
+  board: esp32-s3-devkitc-1
+  framework:
+    type: esp-idf
+
+# Enable logging
+logger:
+
+# Enable Home Assistant API
+api:
+  encryption:
+    key: !secret key_reterminal
+
+ota:
+  - platform: esphome
+    password: !secret ota_reterminal
+
+wifi:
+  networks:
+    - ssid: !secret wifi_ssid
+      password: !secret wifi_password
+    - ssid: !secret fablab_ssid
+      password: !secret fablab_password
+
+  # Enable fallback hotspot (captive portal) in case wifi connection fails
+  ap:
+    ssid: "Reterminal Fallback Hotspot"
+    password: !secret wifi_password
+    
+psram:
+  mode: octal
+  speed: 80MHz
+
+globals:
+  - id: data_updated
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: recorded_display_refresh
+    type: int
+    restore_value: yes
+    initial_value: '0'
+  - id: id5_batlevel_stored
+    type: int
+    restore_value: True
+    initial_value: '99'
+  - id: id5_bat_max_temp_stored
+    type: int
+    restore_value: True
+    initial_value: '99'
+  - id: id5_bat_min_temp_stored
+    type: int
+    restore_value: True
+    initial_value: '99'
+  - id: weather_now_temperature_stored
+    type: int
+    restore_value: True
+    initial_value: '99'
+  - id: dwd_title_stored
+    restore_value: True
+    type: std::string
+  - id: weather_now_title_stored
+    restore_value: True
+    type: std::string
+
+font:
+  - file: 'fonts/Gotham-Rounded-Bold.ttf'
+    id: font_now_temp
+    size: 80
+    glyphs: °C 1234567890-
+  - file: "gfonts://Inter@700"
+    id: bigfont
+    size: 48
+  - file: "gfonts://Inter@700"
+    id: largefont
+    size: 28
+    glyphsets: GF_Latin_Core
+  - file: "gfonts://Inter@400"
+    id: regularfont
+    size: 20
+    glyphsets: GF_Latin_Core
+
+  - file: "gfonts://Inter@400"
+    id: smallfont
+    size: 16
+    glyphsets: GF_Latin_Core
+  - file: 'fonts/MaterialDesignIconsDesktop.ttf'
+    id: font_material_icons
+    size: 16
+    glyphs:
+      - "\U000F0079"  # mdi-battery
+      - "\U000F050F"            # Thermometer icon
+      - "\U000F058E"            # Humidity icon
+      - "\U000F033E"               # lock
+      - "\U000F033F"               # lock open
+
+  - file: 'fonts/MaterialDesignIconsDesktop.ttf'
+    id: font_mdi_medium
+    size: 48
+    glyphs:
+      - "\U000F0B6C"            # electirc car
+      - "\U000F01B4"               # Garbage
+
+  - file: 'fonts/materialdesignicons-webfont.ttf'
+    id: font_mdi_large
+    size: 128
+    glyphs: &mdi-weather-glyphs
+      - "\U000F0590" # mdi-weather-cloudy
+      - "\U000F0F2F" # mdi-weather-cloudy-alert
+      - "\U000F0E6E" # mdi-weather-cloudy-arrow-right
+      - "\U000F0591" # mdi-weather-fog
+      - "\U000F0592" # mdi-weather-hail
+      - "\U000F0F30" # mdi-weather-hazy
+      - "\U000F0898" # mdi-weather-hurricane
+      - "\U000F0593" # mdi-weather-lightning
+      - "\U000F067E" # mdi-weather-lightning-rainy
+      - "\U000F0594" # mdi-weather-night
+      - "\U000F0F31" # mdi-weather-night-partly-cloudy
+      - "\U000F0595" # mdi-weather-partly-cloudy
+      - "\U000F0F32" # mdi-weather-partly-lightning
+      - "\U000F0F33" # mdi-weather-partly-rainy
+      - "\U000F0F34" # mdi-weather-partly-snowy
+      - "\U000F0F35" # mdi-weather-partly-snowy-rainy
+      - "\U000F0596" # mdi-weather-pouring
+      - "\U000F0597" # mdi-weather-rainy
+      - "\U000F0598" # mdi-weather-snowy
+      - "\U000F0F36" # mdi-weather-snowy-heavy
+      - "\U000F067F" # mdi-weather-snowy-rainy
+      - "\U000F0599" # mdi-weather-sunny
+      - "\U000F0F37" # mdi-weather-sunny-alert
+      - "\U000F14E4" # mdi-weather-sunny-off
+      - "\U000F059A" # mdi-weather-sunset
+      - "\U000F059B" # mdi-weather-sunset-down
+      - "\U000F059C" # mdi-weather-sunset-up
+      - "\U000F0F38" # mdi-weather-tornado
+      - "\U000F059D" # mdi-weather-windy
+      - "\U000F059E" # mdi-weather-windy-variant
+      - "\U000F02D6" # help question mark
+i2c:
+  sda: GPIO19
+  scl: GPIO20
+  scan: false
+
+
+web_server:
+  version: 2
+  include_internal: True
+
+# inspired by https://github.com/trip5/ESPHome-eInk-Boards/blob/main/ESPHome_eink-weatherboard.yaml
+script:
+  - id: get_data_then_refresh_screen
+    mode: single
+    then:
+      - wait_until:
+          condition:
+            lambda: 'return id(data_updated) == true;'
+          timeout: 30s
+      - if:
+          condition:
+            lambda: 'return id(data_updated) == true;'
+          then:
+            - logger.log: "New sensor data. Waiting 8s to settle."
+            - delay: 8s # Wait a bit longer so all the items are received. Might need to be more.
+            - lambda: 'id(data_updated) = false;'
+            - script.execute: refresh_screen
+            - logger.log: "Waiting 40s for refresh to finalise."
+            - delay: 40s # allow sensors to update and the display to actually do its dance
+            - script.execute: deep_sleep_evaluation
+          else:
+            - logger.log: "No new data. Skipping display refresh."
+            - script.execute: deep_sleep_evaluation
+
+  - id: refresh_screen
+    mode: single
+    then:
+      - if:
+          condition:
+            #binary_sensor.is_off: disable_update
+            lambda: 'return true;'
+          then:
+            - lambda: 'id(recorded_display_refresh) += 1;'
+            - lambda: 'id(display_last_update).publish_state(id(homeassistant_time).now().timestamp);'
+            - logger.log: "Refreshing display..."
+            - component.update: epaper_display
+            - lambda: 'id(data_updated) = false;'
+            - script.execute: update_diagnostic_sensors
+          else:
+            - logger.log: "Home Assistant Helper 'Disable Update' is on. Skipping display refresh."
+  
+  - id: deep_sleep_evaluation
+    # This dynamic deep sleep script inspired by https://webbinaro.dev/blog/battery-powered-esp-sensors-esphome/
+    mode: single
+    then:
+      - script.stop: led_blink
+      - light.turn_off: onboard_led
+      - if:
+          condition:
+            - binary_sensor.is_on: deep_sleep_disable_ha # checks Home Assistant Helper
+          then:
+            - logger.log: 'Deep Sleep Disabled. Just delaying for 900s'
+            - delay: 900s
+          else:
+            - logger.log: "Entering deep sleep in 3s ..."
+            - delay: 3s
+            - deep_sleep.enter:
+                id: deep_sleep_control
+      - delay: 2s
+      - script.execute: get_data_then_refresh_screen
+  - id: led_blink
+    # This will make a breathing effect on the status LED if the power is on
+    mode: restart
+    then:
+      - delay: 10s
+      - light.turn_off: onboard_led
+      - delay: 40s
+      - light.turn_on: onboard_led
+      - script.execute: led_blink
+  - id: update_diagnostic_sensors
+    # This will update the diagnostic sensors
+    mode: single
+    then:
+      - component.update: recorded_display_refreshes
+      - component.update: display_last_update
+      #- component.update: wifisignal
+      #- component.update: battery_adc
+
+deep_sleep:
+  id: deep_sleep_control
+  sleep_duration: ${sleep_time}
+
+time:
+  - platform: homeassistant
+    timezone: "${time_zone}"
+    id: homeassistant_time
+  
+
+text_sensor:
+  # No update logic for the waste disposal logic. We just assume that there will be some other
+  # change in the days before so it will just be updated then as well
+  - platform: homeassistant
+    entity_id: sensor.upcoming_waste
+    id: blaue_tonne
+    attribute: Altpapiertonne
+
+  - platform: homeassistant
+    entity_id: sensor.upcoming_waste
+    id: gelbe_tonne
+    attribute: Wertstofftonne
+
+  - platform: homeassistant
+    entity_id: sensor.upcoming_waste
+    id: rote_tonne
+    attribute: Restabfalltonne rot
+
+  - platform: homeassistant
+    entity_id: sensor.upcoming_waste
+    id: gruene_tonne
+    attribute: Biotonne
+
+  - platform: homeassistant
+    entity_id: sensor.stadt_paderborn_current_warning_level
+    id: warning_headline
+    attribute: warning_1_headline
+    on_value:
+      then:
+         - lambda: |-
+            if (x != id(dwd_title_stored))
+              {
+                id(data_updated) = true; 
+                id(refresh_reason).state = "DWD: " + id(dwd_title_stored).substr(20) + "->" + x.substr(20);
+                id(dwd_title_stored) = x;
+              }
+
+  - platform: homeassistant
+    entity_id: sensor.stadt_paderborn_current_warning_level
+    id: warning_description
+    attribute: warning_1_description
+
+  - platform: homeassistant
+    entity_id: weather.forecast_home
+    id: weather_now_title
+    on_value:
+      then:
+         - lambda: |-
+              if (x != id(weather_now_title_stored))
+                {
+                  id(data_updated) = true; 
+                  id(refresh_reason).state = "forecaste_title" + id(weather_now_title_stored) + "->" + x;
+                  id(weather_now_title_stored) = x;
+                }
+
+  - platform: template
+    name: "Display Refresh reason"
+    id: refresh_reason
+    entity_category: diagnostic
+
+sensor:
+  - platform: sht4x
+    temperature:
+      name: "Temperature"
+      id: sht4x_temperature
+    humidity:
+      name: "Humidity"
+      id: sht4x_humidity
+     # on_value:
+     #   then:
+     #     - component.update: epaper_display      
+    address: 0x44
+    update_interval: 600s
+
+  - platform: adc
+    pin: GPIO1
+    name: "Battery Voltage"
+    id: battery_voltage
+    on_value:
+      then:    
+        - component.update: battery_level  
+    update_interval: 300s
+    attenuation: 12db
+    filters:
+      - multiply: 2.0  # Voltage divider compensation
+
+  - platform: homeassistant    
+    id: home_humidity 
+    entity_id: sensor.aqsensorbalkon_humidity 
+  - platform: homeassistant    
+    id: home_temp
+    entity_id: sensor.aqsensorbalkon_temperature
+
+  - platform: homeassistant
+    entity_id: sensor.stadt_paderborn_current_warning_level
+    id: warning_level
+
+  - platform: homeassistant
+    entity_id: sensor.id5pro_battery_level
+    id: id5_battery
+    on_value:
+      then:
+        - lambda: |-
+            int tmp = x * 10;
+            if (tmp != id(id5_batlevel_stored))
+            {
+              id(data_updated) = true; 
+              id(refresh_reason).state = "id5 battery: " + std::to_string(id(id5_batlevel_stored)) + "->" + std::to_string(tmp);
+              id(id5_batlevel_stored) = tmp;
+            }
+
+  - platform: homeassistant
+    entity_id: binary_sensor.id5pro_doors_locked
+    id: id5_locked
+    on_value:
+      then:
+        - logger.log: "id5_lock has new data."
+
+  - platform: homeassistant
+    entity_id: sensor.id5pro_hv_battery_min_temperature
+    id: id5_bat_min_temp
+    on_value:
+      then:
+        - lambda: |-
+            int tmp = x * 10;
+            if (tmp != id(id5_bat_min_temp_stored))
+            {
+              id(data_updated) = true; 
+              id(refresh_reason).state = "id5 min: "+ std::to_string(id(id5_bat_min_temp_stored)) + "->" +  std::to_string(tmp);
+              id(id5_bat_min_temp_stored) = tmp;
+            }
+
+  - platform: homeassistant
+    entity_id: sensor.id5pro_hv_battery_max_temperature
+    id: id5_bat_max_temp
+    on_value:
+      then:
+        - lambda: |-
+            int tmp = x * 10;
+            if (tmp != id(id5_bat_max_temp_stored))
+            {
+              id(data_updated) = true; 
+              id(refresh_reason).state = "id5 max: "+ std::to_string(id(id5_bat_max_temp_stored)) + "->" +  std::to_string(tmp);
+              id(id5_bat_max_temp_stored) = tmp;
+            }
+
+
+  - platform: homeassistant
+    entity_id: sensor.id5pro_battery_cruising_range
+    id: id5_range
+  - platform: template
+    name: "Battery Level"
+    id: battery_level    
+    unit_of_measurement: "%"
+    icon: "mdi:battery"
+    device_class: battery
+    state_class: measurement
+    lambda: 'return id(battery_voltage).state;'
+    update_interval: never
+    filters:
+      - calibrate_linear:
+          - 4.15 -> 100.0
+          - 3.96 -> 90.0
+          - 3.91 -> 80.0
+          - 3.85 -> 70.0
+          - 3.80 -> 60.0
+          - 3.75 -> 50.0
+          - 3.68 -> 40.0
+          - 3.58 -> 30.0
+          - 3.49 -> 20.0
+          - 3.41 -> 10.0
+          - 3.30 -> 5.0
+          - 3.27 -> 0.0
+      - clamp:
+          min_value: 0
+          max_value: 100
+  - platform: homeassistant
+    entity_id: weather.forecast_home
+    attribute: temperature
+    id: weather_now_temperature
+    accuracy_decimals: 0
+    on_value:
+      then:
+        - lambda: |-
+            int tmp = static_cast<int>((x * 10 +5) / 10);
+            if (tmp != id(weather_now_temperature_stored))
+            {
+              id(data_updated) = true; 
+              id(refresh_reason).state = "Wetter T=" + std::to_string(id(weather_now_temperature_stored)) + "->" + std::to_string(tmp);
+              id(weather_now_temperature_stored) = tmp;
+            }
+
+  - platform: template
+    name: "${friendly_name} Display Last Update"
+    id: display_last_update
+    update_interval: never
+    device_class: timestamp
+    entity_category: "diagnostic"
+  - platform: template
+    name: "${friendly_name} Recorded Display Refresh"
+    id: recorded_display_refreshes
+    update_interval: never
+    accuracy_decimals: 0
+    unit_of_measurement: "Refreshes"
+    state_class: "total_increasing"
+    entity_category: "diagnostic"
+    lambda: 'return id(recorded_display_refresh);'
+ 
+  - platform: template
+    name: "wakeup_cause"
+    id: wakeup_cause
+    entity_category: diagnostic
+
+# Physical button sensors
+binary_sensor:
+  - platform: gpio
+    pin:
+      number: GPIO5           # Left white button
+      mode: INPUT_PULLUP
+      inverted: true
+    id: left_button
+    name: "Left Button"
+    on_press:
+      then:
+        - light.toggle: onboard_led
+  - platform: gpio
+    pin:
+      number: GPIO3         # Green button
+      mode: INPUT_PULLUP
+      inverted: true
+    id: green_button
+    name: "Green button"
+    on_press:
+      then:
+        - light.turn_on:
+            id: buzzer
+            brightness: 50%
+        - component.update: epaper_display      
+        - light.turn_on: onboard_led
+        - delay: 200ms
+        - light.turn_off: onboard_led
+        - light.turn_off: buzzer
+  - platform: homeassistant # This sensor is for Home Assistant helper switch to disable deep sleep, remove if not used
+    id: deep_sleep_disable_ha
+    name: "${friendly_name} Disable Deep Sleep HA"
+    entity_id: 'input_boolean.tablet_disable_deepsleep'
+  - platform: template
+    lambda: 'return id(data_updated);'
+    id: data_updated_web
+
+
+output:
+  - platform: gpio
+    pin: GPIO21
+    id: bsp_battery_enable
+  - platform: gpio
+    pin: GPIO6
+    id: led_output
+    inverted: true
+  - platform: ledc   # CORRECTED: 'ledc' is the correct platform for ESP32 PWM.
+    pin: GPIO45
+    id: buzzer_pwm
+    # The frequency determines the pitch of the buzzer's sound. 1000Hz is a mid-range tone.
+    frequency: 1000Hz
+
+light:
+  - platform: binary
+    name: "Onboard LED"
+    output: led_output
+    id: onboard_led
+  - platform: monochromatic
+    output: buzzer_pwm
+    name: "Buzzer"
+    id: buzzer
+    # Setting transition length to 0s makes the buzzer turn on and off instantly.
+    default_transition_length: 0s
+
+# define SPI interface
+spi:
+  clk_pin: GPIO7
+  mosi_pin: GPIO9
+
+display:
+  - platform: epaper_spi
+    id: epaper_display
+    model: Seeed-reTerminal-E1002
+    #update_interval: 1800s
+    update_interval: never
+    setup_priority: 1000
+    lambda: |-
+        const auto BLACK   = Color(0,   0,   0,   0);
+        const auto RED     = Color(255, 0,   0,   0);
+        const auto GREEN   = Color(0,   255, 0,   0);
+        const auto BLUE    = Color(0,   0,   255, 0);
+        const auto YELLOW  = Color(255, 255, 0,   0);
+        const auto WHITE   = Color(255, 255, 255, 0);
+
+        char str[17];
+        time_t currTime = id(homeassistant_time).now().timestamp;
+
+        it.printf(10, 70, id(font_material_icons), GREEN, "\U000F050F");
+        it.printf(30, 65, id(regularfont), GREEN, "%.1f°C", id(home_temp).state);  
+        it.printf(110, 70, id(font_material_icons), GREEN, "\U000F058E");
+        it.printf(150, 65, id(regularfont), GREEN, "%.1f%%", id(home_humidity).state);
+
+        const char *weather_icon_fallback = "\U000F02D6";
+        auto weather_icon = get_weather_icon(id(weather_now_title).state, weather_icon_fallback);
+        if(weather_icon != weather_icon_fallback)
+        {
+            it.printf(10, 10, id(bigfont), BLUE, "Wetter" );
+        }
+        else
+        {
+            /* Show the mappign we are missing in plain sight */
+            it.printf(10, 10, id(bigfont), BLUE,  id(weather_now_title).state.c_str());
+        }
+
+        it.printf(100, 140, id(font_mdi_large), BLACK, TextAlign::TOP_CENTER, "%s", weather_icon);
+        it.printf(300, 158, id(font_now_temp), BLACK, TextAlign::TOP_CENTER, "%2.0f°C", id(weather_now_temperature).state);
+
+        it.printf(470, 10, id(bigfont), BLUE, "Status");
+        it.filled_rectangle(450, 70, 300, 250, BLUE);
+        
+        // Car status
+        constexpr int car_line1 = 75;
+        constexpr int car_line2 = 99;
+        
+        it.printf(470, 80, id(font_mdi_medium), WHITE, "\U000F0B6C");
+        it.printf(525, car_line1, id(regularfont), WHITE, "%2.0f%%", id(id5_battery).state);
+        it.printf(525, car_line2, id(font_material_icons), WHITE, id(id5_locked).state? "\U000F033E" : "\U000F033F");
+
+        it.printf(585, car_line1, id(regularfont), WHITE, "%2.1f °C", id(id5_bat_min_temp).state);
+        it.printf(585, car_line2, id(regularfont), WHITE, "%2.1f °C", id(id5_bat_max_temp).state);
+
+        it.printf(670, car_line1, id(regularfont), WHITE, "%3.0f%%", id(id5_battery).state);
+        it.printf(670, car_line2, id(regularfont), WHITE, "%3.0f km", id(id5_range).state);
+
+        struct tm esp_time {};
+        strptime(id(blaue_tonne).state.c_str(), "%Y-%m-%d", &esp_time);
+
+        time_t upcoming_time = mktime(&esp_time);
+
+        auto delta = upcoming_time - currTime;
+
+        strftime(str, sizeof(str), "%a %d.%m", &esp_time);
+
+        int ycol = 150;
+        
+        // Garbage
+        bool show_garbage_icon = false;
+
+        if (parse_tonne(id(blaue_tonne).state, str, sizeof(str)))
+        {
+          show_garbage_icon = true;
+          it.printf(525, ycol , id(regularfont), WHITE, "%s %s", "Papier", str);
+          ycol += 24;
+        }
+
+        if (parse_tonne(id(gruene_tonne).state, str, sizeof(str)))
+        {
+          show_garbage_icon = true;
+          it.printf(525, ycol , id(regularfont), WHITE, "%s %s", "Grün", str);
+          ycol += 24;
+        }
+
+        if (parse_tonne(id(rote_tonne).state, str, sizeof(str)))
+        {
+          show_garbage_icon = true;
+          it.printf(525, ycol , id(regularfont), WHITE, "%s %s", "Rot", str);
+          ycol += 24;
+        }
+
+        if (parse_tonne(id(gelbe_tonne).state, str, sizeof(str)))
+        {
+          show_garbage_icon = true;
+          it.printf(525, ycol , id(regularfont), WHITE, "%s %s", "Gelb", str);
+          ycol += 24;
+        }
+
+        const auto garbage_colour = WHITE;
+        if (show_garbage_icon)
+          it.printf(470, 140,  id(font_mdi_medium), garbage_colour, "\U000F01B4");
+    
+
+        // Wetter Warning
+        if (id(warning_level).state >= 1)
+        {
+          it.filled_rectangle(10,340, 780, 100, YELLOW );
+          it.printf(20, 340, id(largefont), RED, id(warning_headline).state.c_str());
+
+          int limit = 100;
+          auto font= id(smallfont);
+
+          std::string s = id(warning_description).state.c_str();
+          if (s.size() < 150)
+            {
+              limit = 70;
+              font = id(regularfont);
+            }
+
+          int space = 0;
+          int i = 0;
+          int start = 0;
+          int line = 0;
+          int ypos = 380;
+
+          // Loop through string, counting spaces and replacing the last one with \0 if the count exceeds the limit
+          while (i < s.length()) {
+            if (s.substr(i, 1) == " ") {
+              space = i;
+            }
+
+            if (line > limit - 1) {
+              it.printf(20, ypos, font, BLACK, s.substr(start, space).c_str());
+              ypos += 30;
+              start = space+1;
+              line = 0;
+            }
+
+            i++;
+            line++;
+          }
+          it.printf(20, ypos, id(smallfont), BLACK, s.substr(start).c_str());
+        }
+
+
+        // Status informationen am unteren Rand
+        it.filled_rectangle(0, 450, 800, 30, BLACK);
+
+        constexpr int yoffset_status_text = 455;
+
+        it.printf(6, yoffset_status_text, id(font_material_icons), WHITE, "\U000F0079");
+        it.printf(30, yoffset_status_text, id(smallfont), WHITE, "%2.0f% (%2.2fV)", id(battery_level).state, id(battery_voltage).state );
+
+        constexpr int internal_temp_offset = 200;
+
+        it.printf(internal_temp_offset, yoffset_status_text, id(font_material_icons), WHITE, "\U000F050F");
+        it.printf(internal_temp_offset + 20, yoffset_status_text, id(smallfont), WHITE, "%.1f°C", id(sht4x_temperature).state);  
+        it.printf(internal_temp_offset + 80, yoffset_status_text, id(font_material_icons), WHITE, "\U000F058E");
+        it.printf(internal_temp_offset + 100, yoffset_status_text, id(smallfont), WHITE, "%.1f%%", id(sht4x_humidity).state);
+
+        it.printf(380, yoffset_status_text, id(smallfont), WHITE, "%s", id(refresh_reason).state.c_str());
+
+        strftime(str, sizeof(str), "%k:%M %a", localtime(&currTime));
+        it.printf(650, yoffset_status_text, id(smallfont), WHITE, "Update %s", str);
+
+
